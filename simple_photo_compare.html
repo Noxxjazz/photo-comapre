@@ -1,0 +1,998 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+ <meta charset="UTF-8" />
+ <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+ <title>Photo Compare</title>
+ <link rel="preconnect" href="https://fonts.googleapis.com" />
+ <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+ <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+ <script src="https://cdn.tailwindcss.com"></script>
+ <script src="https://cdn.jsdelivr.net/npm/exifr/dist/full.umd.js"></script>
+ <style>
+ * {
+ box-sizing: border-box;
+ user-select: none;
+ -webkit-user-select: none;
+ -webkit-touch-callout: none;
+ }
+ html, body {
+ margin: 0;
+ padding: 0;
+ height: 100dvh;
+ width: 100vw;
+ background-color: #0f1115;
+ color: #e4e4e7;
+ font-family: 'Inter', system-ui, sans-serif;
+ overflow: hidden;
+ overscroll-behavior: none;
+ touch-action: none;
+ }
+ .selectable-text {
+ user-select: text;
+ -webkit-user-select: text;
+ }
+ .exif-overlay {
+ background: rgba(10, 10, 12, 0.35);
+ backdrop-filter: blur(4px);
+ -webkit-backdrop-filter: blur(4px);
+ text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+ padding-bottom: max(0.375rem, env(safe-area-inset-bottom));
+ }
+ .top-controls-pill {
+ top: max(0.75rem, env(safe-area-inset-top));
+ right: max(0.75rem, env(safe-area-inset-right));
+ }
+ .canvas-bg {
+ background-color: #0b0d10;
+ background-image:
+ linear-gradient(45deg, #12151a 25%, transparent 25%),
+ linear-gradient(-45deg, #12151a 25%, transparent 25%),
+ linear-gradient(45deg, transparent 75%, #12151a 75%),
+ linear-gradient(-45deg, transparent 75%, #12151a 75%);
+ background-size: 20px 20px;
+ background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+ }
+ </style>
+</head>
+<body class="h-[100dvh] w-screen flex flex-col bg-[#0f1115] text-zinc-200 overflow-hidden">
+
+ <!-- Hidden Multi-File Input -->
+ <input type="file" id="fileInput" multiple accept="image/*,.heic,.heif,.tif,.tiff" class="hidden" />
+
+ <!-- SCREEN 1: ULTRA-MINIMAL LAUNCH SCREEN -->
+ <main id="startScreen" class="flex-1 w-full h-full flex flex-col items-center justify-center p-6 relative">
+ <button
+ id="btnSelectImages"
+ class="px-8 py-4 rounded-2xl bg-purple-800 hover:bg-purple-700 active:scale-[0.98] text-white font-semibold text-lg tracking-tight shadow-[0_0_40px_rgba(107,33,168,0.4)] transition cursor-pointer"
+ >
+ Select Image(s)
+ </button>
+
+ <!-- Subtle message if user picks only 1 image or drags files -->
+ <p id="startHint" class="mt-4 text-xs text-zinc-500 transition-opacity duration-200 h-4"></p>
+
+ <!-- Drag-and-drop full-screen highlight -->
+ <div id="dropHighlight" class="hidden absolute inset-4 rounded-3xl border-2 border-dashed border-cyan-400/70 bg-cyan-500/5 pointer-events-none"></div>
+ </main>
+
+ <!-- SCREEN 2: COMPARISON VIEW -->
+ <section id="compareScreen" class="hidden flex-1 w-full h-full flex-col min-h-0 relative">
+ <!-- Minimal Floating Top-Right Pill with Mobile Touch Targets & Safe-Area Insets -->
+ <div class="top-controls-pill fixed z-30 flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 rounded-full bg-zinc-950/75 backdrop-blur-md border border-white/10 shadow-xl max-w-[calc(100vw-1.5rem)]">
+ <span id="alignStatusBadge" class="hidden text-[11px] font-mono text-amber-400 animate-pulse px-1.5 whitespace-nowrap">
+ Aligning...
+ </span>
+ <span id="individualPanBadge" class="hidden sm:inline-block hidden text-[11px] font-mono text-amber-300/90 px-1.5 whitespace-nowrap">
+ Individual Pan
+ </span>
+ <button
+ id="btnToggleAlign"
+ class="min-h-[36px] px-3 py-1.5 rounded-full bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 hover:bg-cyan-500/30 active:bg-cyan-500/40 text-xs sm:text-[11px] font-medium transition cursor-pointer whitespace-nowrap"
+ >
+ Auto-Align: ON
+ </button>
+ <button
+ id="btnResetZoom"
+ class="min-h-[36px] px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/15 active:bg-white/25 text-zinc-200 text-xs sm:text-[11px] font-medium transition cursor-pointer whitespace-nowrap"
+ >
+ Reset
+ </button>
+ <button
+ id="btnChangeImages"
+ class="min-h-[36px] px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/15 active:bg-white/25 text-zinc-200 text-xs sm:text-[11px] font-medium transition cursor-pointer whitespace-nowrap"
+ >
+ Select Image(s)
+ </button>
+ </div>
+
+ <!-- Dynamic Grid Container (Adapts between Landscape and Portrait) -->
+ <div id="gridContainer" class="flex-1 min-h-0 min-w-0 w-full h-full grid gap-[1px] bg-zinc-800/90">
+ <!-- Image panes rendered dynamically -->
+ </div>
+ </section>
+
+ <!-- Subtle Floating Toast -->
+ <div id="toast" class="fixed bottom-5 left-1/2 -translate-x-1/2 px-4 py-2 rounded-xl bg-zinc-900/95 border border-zinc-700 text-xs text-zinc-200 shadow-2xl opacity-0 pointer-events-none transition-opacity duration-200 z-50"></div>
+
+ <script>
+ (function () {
+ 'use strict';
+
+ const state = {
+ photos: [], // Up to 4 items: { file, name, width, height, img, exifFields, align: { dx, dy, angle }, manualX, manualY }
+ autoAlign: true,
+ view: {
+ zoom: 1, // Multiplier on top of baseFitScale (1 = fit to pane)
+ panX: 0, // Shared pan offset in reference-image pixels
+ panY: 0,
+ },
+ paneObserver: null,
+ };
+
+ const els = {
+ fileInput: document.getElementById('fileInput'),
+ startScreen: document.getElementById('startScreen'),
+ btnSelectImages: document.getElementById('btnSelectImages'),
+ startHint: document.getElementById('startHint'),
+ dropHighlight: document.getElementById('dropHighlight'),
+ compareScreen: document.getElementById('compareScreen'),
+ btnChangeImages: document.getElementById('btnChangeImages'),
+ alignStatusBadge: document.getElementById('alignStatusBadge'),
+ individualPanBadge: document.getElementById('individualPanBadge'),
+ btnToggleAlign: document.getElementById('btnToggleAlign'),
+ btnResetZoom: document.getElementById('btnResetZoom'),
+ gridContainer: document.getElementById('gridContainer'),
+ toast: document.getElementById('toast'),
+ };
+
+ function showToast(msg) {
+ els.toast.textContent = msg;
+ els.toast.classList.remove('opacity-0');
+ clearTimeout(els.toast._timer);
+ els.toast._timer = setTimeout(() => els.toast.classList.add('opacity-0'), 2800);
+ }
+
+ /**
+ * File Loading & Multi-Image Validation
+ */
+ async function handleFilesSelected(fileList) {
+ const files = Array.from(fileList || []).filter(
+ (f) => f.type.startsWith('image/') || /\.(heic|heif|tif|tiff)$/i.test(f.name)
+ );
+
+ if (files.length < 2) {
+ const msg = 'Please select at least 2 images (up to 4) to compare.';
+ els.startHint.textContent = msg;
+ showToast(msg);
+ return;
+ }
+
+ els.startHint.textContent = '';
+ const selected = files.slice(0, 4);
+ if (files.length > 4) {
+ showToast('Loaded the first 4 images (maximum supported).');
+ }
+
+ const loadedPhotos = [];
+ for (const file of selected) {
+ try {
+ const img = await loadImageFromFile(file);
+ const exifFields = await parsePhotoExif(file);
+ loadedPhotos.push({
+ file,
+ name: file.name,
+ width: img.naturalWidth,
+ height: img.naturalHeight,
+ img,
+ exifFields,
+ align: { dx: 0, dy: 0, angle: 0 },
+ manualX: 0,
+ manualY: 0,
+ });
+ } catch (err) {
+ console.error('Error loading image:', file.name, err);
+ }
+ }
+
+ if (loadedPhotos.length < 2) {
+ showToast('Could not load at least 2 valid images.');
+ return;
+ }
+
+ state.photos = loadedPhotos;
+ state.view.zoom = 1;
+ state.view.panX = 0;
+ state.view.panY = 0;
+ state.autoAlign = true;
+ updateAlignToggleUI();
+
+ // Switch from Screen 1 to Screen 2
+ els.startScreen.classList.add('hidden');
+ els.compareScreen.classList.remove('hidden');
+ els.compareScreen.classList.add('flex');
+
+ buildGridPanes();
+ requestAnimationFrame(() => {
+ resizeCanvases();
+ });
+
+ // Immediately run automatic alignment
+ await autoAlignAll();
+ }
+
+ function loadImageFromFile(file) {
+ return new Promise((resolve, reject) => {
+ const url = URL.createObjectURL(file);
+ const img = new Image();
+ img.onload = () => {
+ URL.revokeObjectURL(url);
+ resolve(img);
+ };
+ img.onerror = (err) => {
+ URL.revokeObjectURL(url);
+ reject(err);
+ };
+ img.src = url;
+ });
+ }
+
+ /**
+ * Parse key EXIF fields for concise display at the bottom of each photo
+ */
+ async function parsePhotoExif(file) {
+ let data = {};
+ try {
+ if (window.exifr) {
+ const parsed = await window.exifr.parse(file, {
+ tiff: true,
+ exif: true,
+ gps: false,
+ iptc: false,
+ xmp: false,
+ });
+ if (parsed) data = parsed;
+ }
+ } catch (err) {
+ console.warn('EXIF parse skipped:', file.name, err);
+ }
+
+ const make = data.Make ? String(data.Make).trim() : '';
+ const model = data.Model ? String(data.Model).trim() : '';
+ let camera = model;
+ if (make && model && !model.toLowerCase().startsWith(make.toLowerCase())) {
+ camera = `${make} ${model}`;
+ } else if (!model && make) {
+ camera = make;
+ }
+
+ const lens = data.LensModel ? String(data.LensModel).trim() : '';
+ const focal = data.FocalLength ? `${Math.round(Number(data.FocalLength) * 10) / 10}mm` : '';
+ const fNum = data.FNumber ? `f/${Number(data.FNumber)}` : '';
+ const exposure = formatShutter(data.ExposureTime);
+ const isoVal = data.ISO || data.ISOSpeedRatings;
+ const iso = isoVal ? `ISO ${Array.isArray(isoVal) ? isoVal[0] : isoVal}` : '';
+ const dateStr = formatExifDate(data.DateTimeOriginal || data.CreateDate || data.ModifyDate);
+
+ return {
+ camera: camera || '—',
+ lens: lens || '',
+ focal,
+ aperture: fNum,
+ shutter: exposure,
+ iso,
+ date: dateStr,
+ };
+ }
+
+ function formatShutter(val) {
+ if (!val) return '';
+ const num = Number(val);
+ if (Number.isNaN(num) || num <= 0) return String(val);
+ if (num >= 1) return `${Math.round(num * 10) / 10}s`;
+ const denom = Math.round(1 / num);
+ return `1/${denom}s`;
+ }
+
+ function formatExifDate(val) {
+ if (!val) return '';
+ if (val instanceof Date && !Number.isNaN(val.getTime())) {
+ const pad = (n) => String(n).padStart(2, '0');
+ return `${val.getFullYear()}-${pad(val.getMonth() + 1)}-${pad(val.getDate())} ${pad(val.getHours())}:${pad(val.getMinutes())}`;
+ }
+ return String(val);
+ }
+
+ /**
+ * Update Grid Template Columns/Rows based on image count and screen orientation
+ */
+ function updateGridTemplate() {
+ const count = state.photos.length;
+ if (!count) return;
+
+ const isNarrowPortrait = window.innerWidth < window.innerHeight && window.innerWidth < 768;
+
+ // Layout strictly depends on number of selected images (2, 3, or 4) and orientation
+ // Use minmax(0, 1fr) to prevent wide images from stretching grid tracks unevenly
+ if (count === 2) {
+ if (isNarrowPortrait) {
+ els.gridContainer.style.gridTemplateColumns = 'minmax(0, 1fr)';
+ els.gridContainer.style.gridTemplateRows = 'repeat(2, minmax(0, 1fr))';
+ } else {
+ els.gridContainer.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
+ els.gridContainer.style.gridTemplateRows = 'minmax(0, 1fr)';
+ }
+ } else if (count === 3) {
+ if (isNarrowPortrait) {
+ els.gridContainer.style.gridTemplateColumns = 'minmax(0, 1fr)';
+ els.gridContainer.style.gridTemplateRows = 'repeat(3, minmax(0, 1fr))';
+ } else {
+ els.gridContainer.style.gridTemplateColumns = 'repeat(3, minmax(0, 1fr))';
+ els.gridContainer.style.gridTemplateRows = 'minmax(0, 1fr)';
+ }
+ } else {
+ els.gridContainer.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
+ els.gridContainer.style.gridTemplateRows = 'repeat(2, minmax(0, 1fr))';
+ }
+ }
+
+ /**
+ * Build Responsive Grid Layout with Ultra-Subtle Floating EXIF at the Bottom
+ */
+ function buildGridPanes() {
+ const count = state.photos.length;
+ els.gridContainer.innerHTML = '';
+
+ if (state.paneObserver) {
+ state.paneObserver.disconnect();
+ }
+
+ updateGridTemplate();
+
+ // Detect differing EXIF values across photos so subtle highlights help comparison
+ const keysToCompare = ['camera', 'lens', 'focal', 'aperture', 'shutter', 'iso'];
+ const diffMap = {};
+ keysToCompare.forEach((key) => {
+ const vals = state.photos.map((p) => p.exifFields[key] || '');
+ diffMap[key] = new Set(vals).size > 1;
+ });
+
+ state.paneObserver = new ResizeObserver(() => {
+ resizeCanvases();
+ });
+
+ state.photos.forEach((photo, idx) => {
+ const pane = document.createElement('div');
+ pane.className = 'relative flex flex-col min-h-0 min-w-0 w-full h-full overflow-hidden canvas-bg';
+ pane.dataset.index = String(idx);
+
+ // Full-bleed Canvas Area
+ const canvasWrap = document.createElement('div');
+ canvasWrap.className = 'relative flex-1 min-h-0 min-w-0 w-full h-full overflow-hidden cursor-grab active:cursor-grabbing touch-none';
+ canvasWrap.dataset.role = 'canvas-wrap';
+
+ const canvas = document.createElement('canvas');
+ canvas.className = 'block';
+ canvas.dataset.index = String(idx);
+ canvasWrap.appendChild(canvas);
+ pane.appendChild(canvasWrap);
+
+ // Ultra-subtle semitransparent floating EXIF overlay at bottom of each image
+ const exifBar = document.createElement('div');
+ exifBar.className = 'exif-overlay absolute bottom-0 inset-x-0 z-10 px-3 py-1.5 text-[11px] leading-snug text-zinc-200/90 selectable-text pointer-events-auto border-t border-white/[0.04]';
+
+ const e = photo.exifFields;
+ const items = [
+ { text: `${idx + 1}. ${photo.name}`, diff: false, bold: true },
+ { text: `${photo.width}×${photo.height}`, diff: false },
+ { text: e.camera !== '—' ? e.camera : '', diff: diffMap.camera },
+ { text: e.lens, diff: diffMap.lens },
+ { text: e.focal, diff: diffMap.focal },
+ { text: e.aperture, diff: diffMap.aperture },
+ { text: e.shutter, diff: diffMap.shutter },
+ { text: e.iso, diff: diffMap.iso },
+ { text: e.date, diff: false },
+ ].filter((item) => item.text);
+
+ exifBar.innerHTML = items
+ .map((item) => {
+ const cls = item.bold
+ ? 'font-medium text-white/95'
+ : item.diff
+ ? 'font-mono text-cyan-200/95'
+ : 'font-mono text-zinc-200/80';
+ return `<span class="${cls}">${escapeHtml(item.text)}</span>`;
+ })
+ .join('<span class="mx-1.5 text-white/25">•</span>');
+
+ pane.appendChild(exifBar);
+ els.gridContainer.appendChild(pane);
+
+ // Observe pane resize to keep canvas pixel dimensions exact
+ state.paneObserver.observe(canvasWrap);
+
+ // Bind synchronized or individual pan & zoom interactions
+ attachInteractionHandlers(canvasWrap, idx);
+ });
+
+ resizeCanvases();
+ }
+
+ function escapeHtml(str) {
+ return String(str)
+ .replace(/&/g, '&amp;')
+ .replace(/</g, '&lt;')
+ .replace(/>/g, '&gt;')
+ .replace(/"/g, '&quot;');
+ }
+
+ /**
+ * Synchronized Pan, Pinch-to-Zoom & Double-Tap Reset when Auto-Align is ON;
+ * Individual Single-Photo Pan & Focal Pinch-Zoom when Auto-Align is OFF.
+ */
+ function attachInteractionHandlers(el, photoIdx) {
+ const activePointers = new Map(); // pointerId -> { clientX, clientY }
+ let prevCentroid = null;
+ let prevDistance = null;
+ let downTime = 0;
+ let downPos = null;
+ let movedBeyondTap = false;
+ let lastTapTime = 0;
+ let lastTapPos = null;
+
+ const getBaseScale = () => {
+ const ref = state.photos[0];
+ if (!ref) return 1;
+ const rect = el.getBoundingClientRect();
+ const w = Math.max(1, rect.width);
+ const h = Math.max(1, rect.height);
+ return Math.min(w / ref.width, h / ref.height);
+ };
+
+ const getGestureMetrics = () => {
+ const pts = Array.from(activePointers.values());
+ if (pts.length === 1) {
+ return {
+ centroid: { x: pts[0].clientX, y: pts[0].clientY },
+ distance: null,
+ };
+ }
+ const p1 = pts[0];
+ const p2 = pts[1];
+ return {
+ centroid: {
+ x: (p1.clientX + p2.clientX) / 2,
+ y: (p1.clientY + p2.clientY) / 2,
+ },
+ distance: Math.hypot(p2.clientX - p1.clientX, p2.clientY - p1.clientY),
+ };
+ };
+
+ const applyPanDelta = (dxPx, dyPx, scale) => {
+ if (state.autoAlign) {
+ state.view.panX += dxPx / scale;
+ state.view.panY += dyPx / scale;
+ } else {
+ const photo = state.photos[photoIdx];
+ if (photo) {
+ photo.manualX += dxPx / scale;
+ photo.manualY += dyPx / scale;
+ }
+ }
+ };
+
+ el.addEventListener('pointerdown', (ev) => {
+ if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+ el.setPointerCapture(ev.pointerId);
+ activePointers.set(ev.pointerId, { clientX: ev.clientX, clientY: ev.clientY });
+
+ // Re-anchor centroid/distance immediately so switching between 1 and 2 fingers never jumps
+ const metrics = getGestureMetrics();
+ prevCentroid = metrics.centroid;
+ prevDistance = metrics.distance;
+
+ if (activePointers.size === 1) {
+ downTime = performance.now();
+ downPos = { x: ev.clientX, y: ev.clientY };
+ movedBeyondTap = false;
+ } else {
+ movedBeyondTap = true;
+ }
+ });
+
+ el.addEventListener('pointermove', (ev) => {
+ if (!activePointers.has(ev.pointerId)) return;
+ activePointers.set(ev.pointerId, { clientX: ev.clientX, clientY: ev.clientY });
+
+ if (downPos && activePointers.size === 1) {
+ if (Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y) > 10) {
+ movedBeyondTap = true;
+ }
+ }
+
+ const metrics = getGestureMetrics();
+ if (!prevCentroid) {
+ prevCentroid = metrics.centroid;
+ prevDistance = metrics.distance;
+ return;
+ }
+
+ const baseScale = getBaseScale();
+ const dxPx = metrics.centroid.x - prevCentroid.x;
+ const dyPx = metrics.centroid.y - prevCentroid.y;
+
+ if (activePointers.size >= 2 && metrics.distance && prevDistance && prevDistance > 4) {
+ // Simultaneous two-finger pan + pinch-to-zoom around midpoint
+ const oldScale = baseScale * state.view.zoom;
+ const scaleRatio = metrics.distance / prevDistance;
+ const nextZoom = Math.min(25, Math.max(0.25, state.view.zoom * scaleRatio));
+ const newScale = baseScale * nextZoom;
+
+ const rect = el.getBoundingClientRect();
+ const centerX = rect.left + rect.width / 2;
+ const centerY = rect.top + rect.height / 2;
+
+ // Focal offset relative to pane center before and after midpoint movement
+ const prevOffsetX = prevCentroid.x - centerX;
+ const prevOffsetY = prevCentroid.y - centerY;
+ const currOffsetX = metrics.centroid.x - centerX;
+ const currOffsetY = metrics.centroid.y - centerY;
+
+ const photo = state.photos[photoIdx];
+ const extraX = photo ? photo.manualX : 0;
+ const extraY = photo ? photo.manualY : 0;
+
+ // Image coordinate under previous pinch midpoint
+ const imgX = prevOffsetX / oldScale - (state.view.panX + extraX);
+ const imgY = prevOffsetY / oldScale - (state.view.panY + extraY);
+
+ state.view.zoom = nextZoom;
+
+ if (state.autoAlign) {
+ state.view.panX = currOffsetX / newScale - imgX;
+ state.view.panY = currOffsetY / newScale - imgY;
+ } else if (photo) {
+ photo.manualX = currOffsetX / newScale - imgX - state.view.panX;
+ photo.manualY = currOffsetY / newScale - imgY - state.view.panY;
+ }
+ } else {
+ // Single-pointer pan
+ const effectiveScale = baseScale * state.view.zoom;
+ applyPanDelta(dxPx, dyPx, effectiveScale);
+ }
+
+ prevCentroid = metrics.centroid;
+ prevDistance = metrics.distance;
+ renderCanvases();
+ });
+
+ const endPointer = (ev) => {
+ if (!activePointers.has(ev.pointerId)) return;
+ activePointers.delete(ev.pointerId);
+ try {
+ el.releasePointerCapture(ev.pointerId);
+ } catch (_) {}
+
+ // Check for single-tap / double-tap reset on touch or pen
+ if (activePointers.size === 0 && !movedBeyondTap && (ev.pointerType === 'touch' || ev.pointerType === 'pen')) {
+ const now = performance.now();
+ const elapsed = now - downTime;
+ if (elapsed < 300) {
+ if (
+ lastTapTime &&
+ now - lastTapTime < 320 &&
+ lastTapPos &&
+ Math.hypot(ev.clientX - lastTapPos.x, ev.clientY - lastTapPos.y) < 35
+ ) {
+ resetViewAndOffsets();
+ lastTapTime = 0;
+ lastTapPos = null;
+ } else {
+ lastTapTime = now;
+ lastTapPos = { x: ev.clientX, y: ev.clientY };
+ }
+ }
+ }
+
+ // Re-anchor remaining finger smoothly if one finger is lifted during a pinch
+ if (activePointers.size > 0) {
+ const metrics = getGestureMetrics();
+ prevCentroid = metrics.centroid;
+ prevDistance = metrics.distance;
+ } else {
+ prevCentroid = null;
+ prevDistance = null;
+ downPos = null;
+ }
+ };
+
+ el.addEventListener('pointerup', endPointer);
+ el.addEventListener('pointercancel', endPointer);
+
+ el.addEventListener(
+ 'wheel',
+ (ev) => {
+ ev.preventDefault();
+ const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
+ const nextZoom = Math.min(25, Math.max(0.25, state.view.zoom * factor));
+ if (nextZoom === state.view.zoom) return;
+
+ const rect = el.getBoundingClientRect();
+ const baseScale = getBaseScale();
+ const oldScale = baseScale * state.view.zoom;
+ const newScale = baseScale * nextZoom;
+
+ const offsetX = ev.clientX - (rect.left + rect.width / 2);
+ const offsetY = ev.clientY - (rect.top + rect.height / 2);
+
+ const photo = state.photos[photoIdx];
+ const extraX = photo ? photo.manualX : 0;
+ const extraY = photo ? photo.manualY : 0;
+
+ const imgX = offsetX / oldScale - (state.view.panX + extraX);
+ const imgY = offsetY / oldScale - (state.view.panY + extraY);
+
+ state.view.zoom = nextZoom;
+ if (state.autoAlign) {
+ state.view.panX = offsetX / newScale - imgX;
+ state.view.panY = offsetY / newScale - imgY;
+ } else if (photo) {
+ photo.manualX = offsetX / newScale - imgX - state.view.panX;
+ photo.manualY = offsetY / newScale - imgY - state.view.panY;
+ }
+
+ renderCanvases();
+ },
+ { passive: false }
+ );
+
+ el.addEventListener('dblclick', () => {
+ resetViewAndOffsets();
+ });
+ }
+
+ function resetViewAndOffsets() {
+ state.view.zoom = 1;
+ state.view.panX = 0;
+ state.view.panY = 0;
+ state.photos.forEach((p) => {
+ p.manualX = 0;
+ p.manualY = 0;
+ });
+ renderCanvases();
+ }
+
+ /**
+ * Resize canvases with strict 1:1 CSS-to-device pixel mapping to prevent any stretching
+ */
+ function resizeCanvases() {
+ const wraps = els.gridContainer.querySelectorAll('[data-role="canvas-wrap"]');
+ const dpr = window.devicePixelRatio || 1;
+ wraps.forEach((wrap) => {
+ const canvas = wrap.querySelector('canvas');
+ if (!canvas) return;
+ const rect = wrap.getBoundingClientRect();
+ const cssW = Math.max(1, Math.floor(rect.width));
+ const cssH = Math.max(1, Math.floor(rect.height));
+ const targetW = Math.round(cssW * dpr);
+ const targetH = Math.round(cssH * dpr);
+
+ canvas.style.width = `${cssW}px`;
+ canvas.style.height = `${cssH}px`;
+ if (canvas.width !== targetW || canvas.height !== targetH) {
+ canvas.width = targetW;
+ canvas.height = targetH;
+ }
+ });
+ renderCanvases();
+ }
+
+ /**
+ * Render each image preserving its exact natural aspect ratio (never stretched)
+ */
+ function renderCanvases() {
+ if (!state.photos.length) return;
+ const ref = state.photos[0];
+ const canvases = els.gridContainer.querySelectorAll('canvas');
+
+ canvases.forEach((canvas) => {
+ const idx = Number(canvas.dataset.index);
+ const photo = state.photos[idx];
+ if (!photo) return;
+
+ const ctx = canvas.getContext('2d');
+ const cw = canvas.width;
+ const ch = canvas.height;
+ if (cw <= 0 || ch <= 0) return;
+
+ ctx.save();
+ ctx.setTransform(1, 0, 0, 1, 0, 0);
+ ctx.clearRect(0, 0, cw, ch);
+ ctx.imageSmoothingEnabled = true;
+ ctx.imageSmoothingQuality = 'high';
+
+ // Uniform base scale that fits the reference photo cleanly inside the pane
+ const baseScale = Math.min(cw / ref.width, ch / ref.height);
+ const scale = baseScale * state.view.zoom;
+
+ // Uniform scale to normalize differing resolutions WITHOUT altering aspect ratio
+ const uniformPhotoScale = Math.min(ref.width / photo.width, ref.height / photo.height);
+
+ // Always preserve auto-alignment offsets and manual offsets so toggling Auto-Align never shifts photos
+ const align = idx > 0 ? photo.align : { dx: 0, dy: 0, angle: 0 };
+ const manualX = photo.manualX;
+ const manualY = photo.manualY;
+
+ ctx.translate(cw / 2, ch / 2);
+ ctx.scale(scale, scale);
+ ctx.translate(
+ state.view.panX + align.dx + manualX,
+ state.view.panY + align.dy + manualY
+ );
+ if (align.angle !== 0) {
+ ctx.rotate((align.angle * Math.PI) / 180);
+ }
+
+ // Scale uniformly by uniformPhotoScale so width/height ratio stays 100% faithful
+ ctx.scale(uniformPhotoScale, uniformPhotoScale);
+ ctx.drawImage(
+ photo.img,
+ -photo.width / 2,
+ -photo.height / 2,
+ photo.width,
+ photo.height
+ );
+ ctx.restore();
+ });
+ }
+
+ /**
+ * Multi-Scale Sobel Gradient Normalized Cross-Correlation (NCC) Auto-Alignment
+ */
+ function extractGradientPatch(img, size, angleDeg, refWidth, refHeight) {
+ const off = document.createElement('canvas');
+ off.width = size;
+ off.height = size;
+ const ctx = off.getContext('2d');
+
+ // Maintain exact natural aspect ratio inside the alignment square patch
+ const aspect = img.naturalWidth / img.naturalHeight;
+ const refAspect = refWidth / refHeight;
+ let drawW = size;
+ let drawH = size;
+ if (aspect >= refAspect) {
+ drawH = size * (refAspect / aspect);
+ } else {
+ drawW = size * (aspect / refAspect);
+ }
+
+ ctx.fillStyle = '#808080';
+ ctx.fillRect(0, 0, size, size);
+ ctx.save();
+ ctx.translate(size / 2, size / 2);
+ if (angleDeg !== 0) {
+ ctx.rotate((angleDeg * Math.PI) / 180);
+ }
+ ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+ ctx.restore();
+
+ const data = ctx.getImageData(0, 0, size, size).data;
+ const gray = new Float32Array(size * size);
+ for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+ gray[p] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+ }
+
+ const grad = new Float32Array(size * size);
+ for (let y = 1; y < size - 1; y++) {
+ for (let x = 1; x < size - 1; x++) {
+ const idx = y * size + x;
+ const gx =
+ -gray[idx - size - 1] + gray[idx - size + 1] -
+ 2 * gray[idx - 1] + 2 * gray[idx + 1] -
+ gray[idx + size - 1] + gray[idx + size + 1];
+ const gy =
+ -gray[idx - size - 1] - 2 * gray[idx - size] - gray[idx - size + 1] +
+ gray[idx + size - 1] + 2 * gray[idx + size] + gray[idx + size + 1];
+ grad[idx] = Math.hypot(gx, gy);
+ }
+ }
+ return grad;
+ }
+
+ function computeNCC(refPatch, tgtPatch, size, shiftX, shiftY, margin) {
+ let sumR = 0, sumT = 0, sumRR = 0, sumTT = 0, sumRT = 0, count = 0;
+ const startX = margin;
+ const endX = size - margin;
+ const startY = margin;
+ const endY = size - margin;
+
+ for (let y = startY; y < endY; y++) {
+ const ty = y - shiftY;
+ if (ty < 1 || ty >= size - 1) continue;
+ const rowR = y * size;
+ const rowT = ty * size;
+ for (let x = startX; x < endX; x++) {
+ const tx = x - shiftX;
+ if (tx < 1 || tx >= size - 1) continue;
+ const r = refPatch[rowR + x];
+ const t = tgtPatch[rowT + tx];
+ sumR += r;
+ sumT += t;
+ sumRR += r * r;
+ sumTT += t * t;
+ sumRT += r * t;
+ count++;
+ }
+ }
+
+ if (count < 25) return -1;
+ const num = sumRT - (sumR * sumT) / count;
+ const denR = sumRR - (sumR * sumR) / count;
+ const denT = sumTT - (sumT * sumT) / count;
+ const den = Math.sqrt(Math.max(0, denR * denT));
+ return den > 1e-6 ? num / den : -1;
+ }
+
+ async function alignSinglePhoto(refPhoto, targetPhoto) {
+ const size = 144;
+ const margin = Math.floor(size * 0.22);
+ const refGrad = extractGradientPatch(refPhoto.img, size, 0, refPhoto.width, refPhoto.height);
+
+ let bestScore = -2;
+ let bestAngle = 0;
+ let bestSx = 0;
+ let bestSy = 0;
+
+ // Coarse search over rotation (-5° to +5°) and translation
+ for (let angle = -5; angle <= 5; angle += 1) {
+ const tgtGrad = extractGradientPatch(targetPhoto.img, size, angle, refPhoto.width, refPhoto.height);
+ for (let sy = -margin; sy <= margin; sy += 2) {
+ for (let sx = -margin; sx <= margin; sx += 2) {
+ const score = computeNCC(refGrad, tgtGrad, size, sx, sy, margin);
+ if (score > bestScore) {
+ bestScore = score;
+ bestAngle = angle;
+ bestSx = sx;
+ bestSy = sy;
+ }
+ }
+ }
+ await new Promise((r) => setTimeout(r, 0));
+ }
+
+ // Fine search around best angle and translation
+ const fineAngles = [bestAngle - 0.5, bestAngle - 0.25, bestAngle, bestAngle + 0.25, bestAngle + 0.5];
+ let fineBestAngle = bestAngle;
+ let fineBestSx = bestSx;
+ let fineBestSy = bestSy;
+
+ for (const angle of fineAngles) {
+ const tgtGrad = extractGradientPatch(targetPhoto.img, size, angle, refPhoto.width, refPhoto.height);
+ for (let sy = bestSy - 2; sy <= bestSy + 2; sy += 1) {
+ for (let sx = bestSx - 2; sx <= bestSx + 2; sx += 1) {
+ const score = computeNCC(refGrad, tgtGrad, size, sx, sy, margin);
+ if (score > bestScore) {
+ bestScore = score;
+ fineBestAngle = angle;
+ fineBestSx = sx;
+ fineBestSy = sy;
+ }
+ }
+ }
+ }
+
+ // Sub-pixel parabolic refinement
+ const finalGrad = extractGradientPatch(targetPhoto.img, size, fineBestAngle, refPhoto.width, refPhoto.height);
+ const c0 = computeNCC(refGrad, finalGrad, size, fineBestSx, fineBestSy, margin);
+ const cxm = computeNCC(refGrad, finalGrad, size, fineBestSx - 1, fineBestSy, margin);
+ const cxp = computeNCC(refGrad, finalGrad, size, fineBestSx + 1, fineBestSy, margin);
+ const cym = computeNCC(refGrad, finalGrad, size, fineBestSx, fineBestSy - 1, margin);
+ const cyp = computeNCC(refGrad, finalGrad, size, fineBestSx, fineBestSy + 1, margin);
+
+ let subX = fineBestSx;
+ let subY = fineBestSy;
+ const denomX = 2 * (cxm - 2 * c0 + cxp);
+ if (Math.abs(denomX) > 1e-6) {
+ const deltaX = (cxm - cxp) / denomX;
+ if (Math.abs(deltaX) < 1) subX += deltaX;
+ }
+ const denomY = 2 * (cym - 2 * c0 + cyp);
+ if (Math.abs(denomY) > 1e-6) {
+ const deltaY = (cym - cyp) / denomY;
+ if (Math.abs(deltaY) < 1) subY += deltaY;
+ }
+
+ return {
+ dx: (subX / size) * refPhoto.width,
+ dy: (subY / size) * refPhoto.height,
+ angle: Math.round(fineBestAngle * 100) / 100,
+ };
+ }
+
+ async function autoAlignAll() {
+ if (state.photos.length < 2) return;
+ els.alignStatusBadge.classList.remove('hidden');
+
+ const ref = state.photos[0];
+ ref.align = { dx: 0, dy: 0, angle: 0 };
+
+ for (let i = 1; i < state.photos.length; i++) {
+ const res = await alignSinglePhoto(ref, state.photos[i]);
+ state.photos[i].align = res;
+ }
+
+ els.alignStatusBadge.classList.add('hidden');
+ renderCanvases();
+ }
+
+ function updateAlignToggleUI() {
+ if (state.autoAlign) {
+ els.btnToggleAlign.textContent = 'Auto-Align: ON';
+ els.btnToggleAlign.className =
+ 'min-h-[36px] px-3 py-1.5 rounded-full bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 hover:bg-cyan-500/30 active:bg-cyan-500/40 text-xs sm:text-[11px] font-medium transition cursor-pointer whitespace-nowrap';
+ els.individualPanBadge.classList.add('hidden');
+ } else {
+ els.btnToggleAlign.textContent = 'Auto-Align: OFF';
+ els.btnToggleAlign.className =
+ 'min-h-[36px] px-3 py-1.5 rounded-full bg-white/5 border border-white/10 text-zinc-400 hover:bg-white/15 active:bg-white/25 text-xs sm:text-[11px] font-medium transition cursor-pointer whitespace-nowrap';
+ els.individualPanBadge.classList.remove('hidden');
+ }
+ }
+
+ /**
+ * Event Bindings
+ */
+ els.btnSelectImages.addEventListener('click', () => {
+ els.fileInput.value = '';
+ els.fileInput.click();
+ });
+
+ els.btnChangeImages.addEventListener('click', () => {
+ els.fileInput.value = '';
+ els.fileInput.click();
+ });
+
+ els.fileInput.addEventListener('change', (ev) => {
+ if (ev.target.files && ev.target.files.length > 0) {
+ handleFilesSelected(ev.target.files);
+ }
+ });
+
+ els.btnToggleAlign.addEventListener('click', () => {
+ state.autoAlign = !state.autoAlign;
+ updateAlignToggleUI();
+ renderCanvases();
+ });
+
+ els.btnResetZoom.addEventListener('click', () => {
+ resetViewAndOffsets();
+ });
+
+ window.addEventListener('resize', () => {
+ updateGridTemplate();
+ resizeCanvases();
+ });
+
+ // Drag-and-drop support anywhere on the window
+ window.addEventListener('dragover', (ev) => {
+ ev.preventDefault();
+ if (!els.startScreen.classList.contains('hidden')) {
+ els.dropHighlight.classList.remove('hidden');
+ }
+ });
+ window.addEventListener('dragleave', (ev) => {
+ if (ev.relatedTarget === null) {
+ els.dropHighlight.classList.add('hidden');
+ }
+ });
+ window.addEventListener('drop', (ev) => {
+ ev.preventDefault();
+ els.dropHighlight.classList.add('hidden');
+ if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length > 0) {
+ handleFilesSelected(ev.dataTransfer.files);
+ }
+ });
+ })();
+ </script>
+</body>
+</html>
